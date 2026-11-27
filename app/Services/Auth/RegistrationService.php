@@ -23,6 +23,10 @@ class RegistrationService
     public function register(string $email, string $password): RegistrationOutcome
     {
         $verificationRequired = (bool) config('verification.registration.enabled');
+        
+        if ($verificationRequired) {
+            throw new LogicException('Verification is required for registration.');
+        } 
 
         // TODO 1: inside DB::transaction(), create the user with
         //           status = $verificationRequired ? UserStatus::Pending : UserStatus::Active
