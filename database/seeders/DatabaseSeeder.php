@@ -15,7 +15,9 @@ class DatabaseSeeder extends Seeder
      */
     public function run(): void
     {
-        // User::factory(10)->create();
+        // The baseline roles and permissions, without which the RBAC
+        // management API cannot be reached at all (spec 02).
+        $this->call(RbacSeeder::class);
 
         User::factory()->create([
             'name' => 'Test User',

@@ -17,5 +17,22 @@ services:
       timeout: 5s
       retries: 10
 
+  # Shared policy cache for RBAC (specs-php/02-rbac/spec.md section 4).
+  # Optional for local work: with RBAC_CACHE_STORE empty the application falls
+  # back to CACHE_STORE, and spec 00 section 2 forbids *requiring* Redis yet.
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres-data:
+  redis-data:
