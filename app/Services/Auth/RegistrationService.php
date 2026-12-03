@@ -4,9 +4,12 @@ namespace App\Services\Auth;
 
 use App\Enums\ChallengePurpose;
 use App\Enums\UserStatus;
+use App\Exceptions\Auth\ChallengeException;
 use App\Models\User;
 use App\Models\VerificationChallenge;
-use LogicException;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * The registration flow of spec 01 section 3.1, minus the HTTP concerns.
@@ -23,50 +26,89 @@ class RegistrationService
     public function register(string $email, string $password): RegistrationOutcome
     {
         $verificationRequired = (bool) config('verification.registration.enabled');
-        
-        if ($verificationRequired) {
-            throw new LogicException('Verification is required for registration.');
-        } 
 
-        // TODO 1: inside DB::transaction(), create the user with
-        //           status = $verificationRequired ? UserStatus::Pending : UserStatus::Active
-        //           email_verified_at = $verificationRequired ? null : now()
-        //         Assign `status` explicitly on the model: it is not fillable, so
-        //         it can never arrive from the request body. The 'password' cast
-        //         hashes the value, so assign it in plaintext.
+        $user = DB::transaction(function () use ($email, $password, $verificationRequired): User {
+            $user = new User;
 
-        // TODO 2: when $verificationRequired, issue the challenge through
-        //         $this->challenges->issue($user, ChallengePurpose::Registration).
-        //         The mail is queued, and spec 00 section 4 requires jobs that
-        //         depend on committed rows to be dispatched after the transaction
-        //         commits - so issue the challenge after the commit, or register
-        //         it with DB::afterCommit().
+            $user->email = $email;
+            // The 'password' cast hashes this on the way in.
+            $user->password = $password;
+            // Assigned explicitly: `status` is not fillable, so no request body
+            // can ever reach it (spec 01 section 3.1).
+            $user->status = $verificationRequired ? UserStatus::Pending : UserStatus::Active;
+            $user->email_verified_at = $verificationRequired ? null : now();
 
-        // TODO 3: log the outcome - user id and whether verification was required,
-        //         never the password (spec 01 section 5).
+            $user->save();
 
-        throw new LogicException('TODO: implement RegistrationService::register()');
+            return $user;
+        });
+
+        // The mail is queued, so the challenge is issued only once the user row
+        // is committed - a worker must never pick the job up before the row it
+        // depends on exists (spec 00 section 4).
+        $challenge = $verificationRequired
+            ? $this->challenges->issue($user, ChallengePurpose::Registration)
+            : null;
+
+        Log::info('registration.created', [
+            'userId' => $user->id,
+            'verificationRequired' => $verificationRequired,
+        ]);
+
+        if (! $verificationRequired) {
+            $this->loginIfConfigured($user);
+        }
+
+        return new RegistrationOutcome($user, $challenge);
     }
 
     /**
      * Verify a pending registration and activate the account.
      *
-     * Activation and challenge consumption must land in the same transaction.
+     * Activation and challenge consumption land in the same transaction.
      */
     public function verify(string $attemptId, string $otpCode): User
     {
-        // TODO 4: $challenge = $this->challenges->verify(
-        //             $attemptId, $otpCode, ChallengePurpose::Registration
-        //         );
+        try {
+            // Outside the transaction on purpose: a failed attempt must be
+            // counted even though the call ends in an exception.
+            $challenge = $this->challenges->solve($attemptId, $otpCode, ChallengePurpose::Registration);
 
-        // TODO 5: activate the challenge's user - status = UserStatus::Active and
-        //         email_verified_at = now(). Only a Pending account may become
-        //         Active; a blocked/deleting/deleted one must not be revived.
+            $user = DB::transaction(function () use ($challenge): User {
+                $this->challenges->consume($challenge);
 
-        // TODO 6: spec 01 section 3.2 - do NOT start a session here unless
-        //         config('verification.login_after_registration') is true.
+                $user = $challenge->user()->lockForUpdate()->first();
 
-        throw new LogicException('TODO: implement RegistrationService::verify()');
+                // Only a Pending account becomes Active. A blocked, deleting or
+                // deleted one must never be revived by an old code; an already
+                // active one has nothing left to verify.
+                if ($user === null || $user->status !== UserStatus::Pending) {
+                    throw ChallengeException::invalid();
+                }
+
+                $user->status = UserStatus::Active;
+                $user->email_verified_at = now();
+                $user->save();
+
+                return $user;
+            });
+        } catch (ChallengeException $e) {
+            // Spec 01 section 5: failed verifications are an outcome too. The
+            // attemptId is opaque; the submitted code never appears here.
+            Log::info('registration.verification.failed', [
+                'attemptId' => $attemptId,
+                'reason' => $e->errorCode,
+            ]);
+
+            throw $e;
+        }
+
+        Log::info('registration.verification.succeeded', ['userId' => $user->id]);
+
+        // Spec 01 section 3.2: no session unless the app is configured for it.
+        $this->loginIfConfigured($user);
+
+        return $user;
     }
 
     /**
@@ -78,8 +120,31 @@ class RegistrationService
      */
     public function resend(string $attemptId): ?VerificationChallenge
     {
-        // TODO 7: find the unconsumed registration challenge; return null when it
-        //         does not exist, otherwise delegate to OtpChallengeService::resend().
-        return null;
+        $challenge = VerificationChallenge::query()
+            ->whereKey($attemptId)
+            ->where('purpose', ChallengePurpose::Registration)
+            ->whereNull('consumed_at')
+            ->first();
+
+        if ($challenge === null) {
+            // Logged server-side, where it is useful; the caller still gets the
+            // same generic answer as a pending attempt.
+            Log::info('registration.resend.ignored', ['attemptId' => $attemptId]);
+
+            return null;
+        }
+
+        return $this->challenges->resend($challenge);
+    }
+
+    /**
+     * Spec 01 sections 3.1 and 3.2: never a silent login. This only ever does
+     * anything when the application explicitly asks for it.
+     */
+    private function loginIfConfigured(User $user): void
+    {
+        if (config('verification.login_after_registration')) {
+            Auth::login($user);
+        }
     }
 }

@@ -2,6 +2,8 @@
 
 use App\Exceptions\Auth\ChallengeException;
 use App\Exceptions\Auth\ResendCooldownException;
+use App\Exceptions\MalformedRequestException;
+use App\Http\Middleware\EnsureJsonBodyIsWellFormed;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -24,7 +26,11 @@ return Application::configure(basePath: dirname(__DIR__))
         apiPrefix: 'api/v1',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        //
+        // Runs before routing-level validation so that an unreadable body is
+        // reported as such (400) instead of as missing fields (422).
+        $middleware->api(prepend: [
+            EnsureJsonBodyIsWellFormed::class,
+        ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         // One JSON error shape for the whole API:
@@ -39,6 +45,13 @@ return Application::configure(basePath: dirname(__DIR__))
             }
 
             [$status, $code, $message, $details, $headers] = match (true) {
+                $e instanceof MalformedRequestException => [
+                    Response::HTTP_BAD_REQUEST,
+                    MalformedRequestException::ERROR_CODE,
+                    $e->getMessage(),
+                    null,
+                    [],
+                ],
                 $e instanceof ValidationException => [
                     Response::HTTP_UNPROCESSABLE_ENTITY,
                     'VALIDATION_FAILED',

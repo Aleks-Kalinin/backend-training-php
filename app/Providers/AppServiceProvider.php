@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use App\Models\User;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -49,26 +50,59 @@ class AppServiceProvider extends ServiceProvider
     protected function configureRateLimiters(): void
     {
         RateLimiter::for('register', function (Request $request) {
-            // TODO 1: return an array of two limits so that both apply:
-            //   - per IP:    Limit::perMinutes($decay, $perIp)->by('register-ip:'.$request->ip())
-            //   - per email: keyed by a HASH of the normalized address, never the
-            //                address itself (spec 03 section 2.1) - e.g.
-            //                hash('sha256', User::normalizeEmail($request->input('email', '')))
-            //
-            // Read the numbers from config('verification.rate_limits.register').
-            return Limit::none();
+            $limits = config('verification.rate_limits.register');
+
+            return [
+                Limit::perMinutes($limits['decay_minutes'], $limits['per_ip'])
+                    ->by('register-ip:'.$request->ip()),
+                // Keyed by a hash of the normalized address, never the address
+                // itself (spec 03 section 2.1).
+                Limit::perMinutes($limits['decay_minutes'], $limits['per_email'])
+                    ->by('register-email:'.$this->emailKey($request)),
+            ];
         });
 
         RateLimiter::for('register-verify', function (Request $request) {
-            // TODO 2: limit per IP and per attemptId, so that guessing a 6-digit
-            //         code is bounded by more than the 5 per-challenge attempts.
-            return Limit::none();
+            $limits = config('verification.rate_limits.verify');
+
+            return [
+                Limit::perMinutes($limits['decay_minutes'], $limits['per_ip'])
+                    ->by('register-verify-ip:'.$request->ip()),
+                // Guessing a 6-digit code is bounded by more than the 5
+                // per-challenge attempts: a new attemptId does not reset this.
+                Limit::perMinutes($limits['decay_minutes'], $limits['per_ip'])
+                    ->by('register-verify-attempt:'.$this->attemptKey($request)),
+            ];
         });
 
         RateLimiter::for('register-resend', function (Request $request) {
-            // TODO 3: limit per IP and per attemptId. The 60-second cooldown is
-            //         enforced separately, on the challenge itself.
-            return Limit::none();
+            $limits = config('verification.rate_limits.resend');
+
+            return [
+                Limit::perMinutes($limits['decay_minutes'], $limits['per_ip'])
+                    ->by('register-resend-ip:'.$request->ip()),
+                // The 60-second cooldown is enforced separately, on the
+                // challenge itself; this caps the total per attempt.
+                Limit::perMinutes($limits['decay_minutes'], $limits['per_ip'])
+                    ->by('register-resend-attempt:'.$this->attemptKey($request)),
+            ];
         });
+    }
+
+    /**
+     * A stable, non-reversible key for the submitted email address.
+     */
+    protected function emailKey(Request $request): string
+    {
+        $email = $request->input('email');
+
+        return hash('sha256', is_string($email) ? User::normalizeEmail($email) : '');
+    }
+
+    protected function attemptKey(Request $request): string
+    {
+        $attemptId = $request->input('attemptId');
+
+        return is_string($attemptId) ? $attemptId : 'missing';
     }
 }

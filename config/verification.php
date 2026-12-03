@@ -30,6 +30,28 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Enumeration policy
+    |--------------------------------------------------------------------------
+    |
+    | Spec 01 section 4: a duplicate email is a 409 "where enumeration policy
+    | permits; otherwise return a generic response".
+    |
+    | Set this to false and a duplicate registration is answered exactly like a
+    | fresh one, so that /auth/register cannot be used to find out who already
+    | has an account. That only works while registration verification is
+    | enabled: the success response is then a bare attemptId, which reveals
+    | nothing. With verification disabled, success carries the created account,
+    | there is nothing truthful to answer with, and the endpoint falls back to
+    | the 409.
+    |
+    */
+
+    'enumeration' => [
+        'reveal_duplicate_email' => env('REGISTRATION_REVEAL_DUPLICATE_EMAIL', true),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | OTP parameters
     |--------------------------------------------------------------------------
     |

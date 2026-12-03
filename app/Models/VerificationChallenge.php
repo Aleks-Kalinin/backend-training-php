@@ -65,8 +65,13 @@ class VerificationChallenge extends Model
      */
     public function resendCooldownRemaining(): int
     {
-        // TODO: compare last_sent_at against config('verification.otp.resend_cooldown')
-        // and return the remaining whole seconds (never negative).
-        return 0;
+        if ($this->last_sent_at === null) {
+            return 0;
+        }
+
+        $readyAt = $this->last_sent_at->addSeconds((int) config('verification.otp.resend_cooldown'));
+
+        // A partial second still counts as "too soon", hence ceil().
+        return max(0, (int) ceil(now()->diffInSeconds($readyAt, false)));
     }
 }

@@ -7,9 +7,13 @@ use App\Http\Requests\Api\V1\Auth\RegisterRequest;
 use App\Http\Requests\Api\V1\Auth\ResendRegistrationRequest;
 use App\Http\Requests\Api\V1\Auth\VerifyRegistrationRequest;
 use App\Http\Resources\UserResource;
+use App\Models\User;
 use App\Services\Auth\RegistrationService;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 /**
  * Spec: specs-php/01-registration/spec.md
@@ -31,27 +35,68 @@ class RegisterController extends Controller
     {
         ['email' => $email, 'password' => $password] = $request->validated();
 
-        // TODO 1: return a 409 when $email already exists. Keep the body generic -
-        //         no hint about whether that account is pending, active or blocked:
-        //
-        //           return response()->json([
-        //               'error' => ['code' => 'EMAIL_ALREADY_REGISTERED', 'message' => '...'],
-        //           ], Response::HTTP_CONFLICT);
-        //
-        //         Mind the race: two simultaneous requests can both pass this
-        //         check, so catch the unique-constraint violation from the insert
-        //         and answer 409 there too.
+        if (User::query()->where('email', $email)->exists()) {
+            return $this->emailAlreadyRegistered();
+        }
 
-        $outcome = $this->registration->register($email, $password);
+        try {
+            $outcome = $this->registration->register($email, $password);
+        } catch (UniqueConstraintViolationException) {
+            // Two simultaneous requests can both pass the check above; the
+            // unique index is what actually decides, so the race ends here.
+            return $this->emailAlreadyRegistered();
+        }
 
-        // TODO 2: branch on $outcome->requiresVerification().
-        //         - verification off -> 201 with UserResource
-        //         - verification on  -> 202 with
-        //             ['data' => ['attemptId' => ..., 'verificationRequired' => true]]
-        //         Do not log the user in in either branch unless
-        //         config('verification.login_after_registration') is true.
+        if ($outcome->requiresVerification()) {
+            return response()->json([
+                'data' => [
+                    'attemptId' => $outcome->challenge->id,
+                    'verificationRequired' => true,
+                ],
+            ], Response::HTTP_ACCEPTED);
+        }
 
-        return response()->json([], Response::HTTP_NOT_IMPLEMENTED);
+        return UserResource::make($outcome->user)
+            ->response()
+            ->setStatusCode(Response::HTTP_CREATED);
+    }
+
+    /**
+     * How a duplicate address is answered.
+     *
+     * By default a 409, worded so that it only admits the address is taken -
+     * never whether that account is pending, active or blocked.
+     *
+     * Where the configured enumeration policy forbids even that much, the
+     * answer becomes the one a fresh registration would have produced. That is
+     * only possible while verification is enabled, because only then does the
+     * success response carry no account data; see config/verification.php.
+     */
+    private function emailAlreadyRegistered(): JsonResponse
+    {
+        // Spec 01 section 5: the outcome is logged, the address is not.
+        Log::info('registration.rejected', ['reason' => 'EMAIL_ALREADY_REGISTERED']);
+
+        $hideDuplicates = ! config('verification.enumeration.reveal_duplicate_email')
+            && config('verification.registration.enabled');
+
+        if ($hideDuplicates) {
+            return response()->json([
+                'data' => [
+                    // Opaque and inert: no account, no challenge, no mail. It
+                    // fails verification exactly as an expired one would.
+                    'attemptId' => (string) Str::uuid(),
+                    'verificationRequired' => true,
+                ],
+            ], Response::HTTP_ACCEPTED);
+        }
+
+        return response()->json([
+            'error' => [
+                'code' => 'EMAIL_ALREADY_REGISTERED',
+                'message' => 'This email address cannot be used.',
+            ],
+        ], Response::HTTP_CONFLICT);
     }
 
     /**
