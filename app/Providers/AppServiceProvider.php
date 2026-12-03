@@ -3,8 +3,11 @@
 namespace App\Providers;
 
 use App\Models\User;
+use App\Services\Rbac\AuthorizationService;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Validation\Rules\Password;
@@ -26,6 +29,25 @@ class AppServiceProvider extends ServiceProvider
     {
         $this->configurePasswordPolicy();
         $this->configureRateLimiters();
+        $this->configureRbacGate();
+    }
+
+    /**
+     * Make every database-defined permission usable as a Gate ability, so a
+     * feature can write `Gate::authorize('users.read')` or
+     * `$user->can('users.read', ['read'])` as well as using the `permission`
+     * route middleware (spec 02 section 3.1 names both as integration points).
+     *
+     * The callback returns null for any ability the policy does not define,
+     * which leaves ordinary Gates and model policies - the ones specs 05 to 12
+     * will register - completely unaffected.
+     */
+    protected function configureRbacGate(): void
+    {
+        Gate::before(function (Authenticatable $user, string $ability, array $arguments = []) {
+            return $this->app->make(AuthorizationService::class)
+                ->resolveAbility($user, $ability, $arguments);
+        });
     }
 
     /**
